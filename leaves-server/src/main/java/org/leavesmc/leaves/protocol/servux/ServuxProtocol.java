@@ -28,3 +28,4 @@ public class ServuxProtocol {
         return Identifier.tryBuild(PROTOCOL_ID, path);
     }
 }
+
