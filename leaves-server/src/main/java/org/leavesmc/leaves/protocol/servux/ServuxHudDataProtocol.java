@@ -1,8 +1,11 @@
 package org.leavesmc.leaves.protocol.servux;
 
+import ca.spottedleaf.moonrise.common.util.TickThread;
 import com.mojang.serialization.DataResult;
+import fun.bm.lophine.config.modules.function.protocol.ServuxProtocolConfig;
+import fun.bm.lophine.utils.concurrent.AbstractConcurrentTable;
+import fun.bm.lophine.utils.concurrent.OptimizedConcurrentTable;
 import io.netty.buffer.Unpooled;
-import net.minecraft.ChatFormatting;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.ListTag;
@@ -18,8 +21,8 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.item.crafting.Recipe;
 import net.minecraft.world.item.crafting.RecipeHolder;
 import net.minecraft.world.level.gamerules.GameRules;
+import net.minecraft.world.level.saveddata.WeatherData;
 import org.jetbrains.annotations.NotNull;
-import org.leavesmc.leaves.LeavesConfig;
 import org.leavesmc.leaves.protocol.core.LeavesCustomPayload;
 import org.leavesmc.leaves.protocol.core.LeavesProtocol;
 import org.leavesmc.leaves.protocol.core.ProtocolHandler;
@@ -27,25 +30,28 @@ import org.leavesmc.leaves.protocol.core.ProtocolUtils;
 import org.leavesmc.leaves.protocol.servux.logger.DataLogger;
 
 import javax.annotation.Nonnull;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.HashMap;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 @LeavesProtocol.Register(namespace = "servux")
 public class ServuxHudDataProtocol implements LeavesProtocol {
 
-    public static final int PROTOCOL_VERSION = 2;
+    public static final int PROTOCOL_VERSION = 3;
+    private static final int LEGACY_PROTOCOL_VERSION = 2;
 
-    private static final List<ServerPlayer> players = new ArrayList<>();
+    private static final Map<ServerPlayer, Integer> players = new ConcurrentHashMap<>();
     private static final int updateInterval = 80;
 
-    private static final HashMap<ServerPlayer, List<DataLogger.Type>> loggerPlayers = new HashMap<>();
-    private static final HashMap<DataLogger.Type, DataLogger<?>> LOGGERS = new HashMap<>();
-    private static final HashMap<DataLogger.Type, Tag> DATA = new HashMap<>();
+    private static final Map<ServerPlayer, List<DataLogger.Type>> loggerPlayers = new ConcurrentHashMap<>();
+    private static final Map<DataLogger.Type, DataLogger<?>> LOGGERS = new ConcurrentHashMap<>();
+    private static final AbstractConcurrentTable<DataLogger.Type, ServerPlayer, Tag> DATA = new OptimizedConcurrentTable<>(false, false, true);
 
-    public static boolean refreshSpawnMetadata = false;
+    private static final AtomicBoolean SPAWN_CHANGED = new AtomicBoolean();
+
+    public static void spawnChanged() {
+        SPAWN_CHANGED.set(true);
+    }
 
     @ProtocolHandler.Init
     private static void initializeLoggers() {
@@ -60,53 +66,69 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         }
     }
 
-    @ProtocolHandler.PlayerJoin
-    private static void onPlayerJoin(ServerPlayer player) {
-        sendHudMetadata(player);
-    }
-
     @ProtocolHandler.PlayerLeave
     private static void onPlayerLeave(ServerPlayer player) {
         players.remove(player);
         loggerPlayers.remove(player);
+        DATA.clearXZ(player);
     }
 
     @ProtocolHandler.PayloadReceiver(payload = HudDataPayload.class)
     public static void onPacketReceive(ServerPlayer player, HudDataPayload payload) {
+        if (!TickThread.isTickThreadFor(player)) {
+            player.getBukkitEntity().taskScheduler.schedule(current -> {
+                if (current == player && !player.hasDisconnected()) onPacketReceive(player, payload);
+            }, null, 1L);
+            return;
+        }
         switch (payload.packetType) {
             case PACKET_C2S_METADATA_REQUEST -> {
-                players.add(player);
-                sendHudMetadata(player);
+                int version = payload.nbt.getIntOr("version", -1);
+                if (version == LEGACY_PROTOCOL_VERSION || version == PROTOCOL_VERSION) {
+                    players.put(player, version);
+                    sendHudMetadata(player);
+                }
             }
-            case PACKET_C2S_SPAWN_DATA_REQUEST -> refreshSpawnMetadata(player);
-            case PACKET_C2S_RECIPE_MANAGER_REQUEST -> refreshRecipeManager(player);
-            case PACKET_C2S_DATA_LOGGER_REQUEST -> refreshLoggers(player, payload.nbt);
+            case PACKET_C2S_SPAWN_DATA_REQUEST -> {
+                if (players.containsKey(player)) refreshSpawnMetadata(player);
+            }
+            case PACKET_C2S_RECIPE_MANAGER_REQUEST -> {
+                if (players.containsKey(player)) refreshRecipeManager(player);
+            }
+            case PACKET_C2S_DATA_LOGGER_REQUEST -> {
+                if (players.containsKey(player)) refreshLoggers(player, payload.nbt);
+            }
+            case PACKET_C2S_UNREGISTER_REPLY -> {
+                players.remove(player);
+                loggerPlayers.remove(player);
+                DATA.clearXZ(player);
+            }
         }
     }
 
     public static void sendHudMetadata(ServerPlayer player) {
         CompoundTag metadata = new CompoundTag();
-        metadata.putString("name", "hud_metadata");
+        metadata.putString("name", "hud_data");
         metadata.putString("id", HudDataPayload.CHANNEL.toString());
-        metadata.putInt("version", PROTOCOL_VERSION);
+        metadata.putInt("version", players.getOrDefault(player, PROTOCOL_VERSION));
         metadata.putString("servux", ServuxProtocol.SERVUX_STRING);
-        if (LeavesConfig.protocol.servux.hudLoggerProtocol) {
+        if (ServuxProtocolConfig.hudLoggerProtocol) {
             CompoundTag nbt = new CompoundTag();
             for (DataLogger.Type type : DataLogger.Type.VALUES) {
                 nbt.putBoolean(type.getSerializedName(), isLoggerTypeEnabled(type));
             }
             metadata.put("Loggers", nbt);
         }
-        putWorldData(metadata);
+        putWorldData(metadata, player);
 
         sendPacket(player, new HudDataPayload(HudDataPayloadType.PACKET_S2C_METADATA, metadata));
     }
 
-    public static void refreshSpawnMetadata(ServerPlayer player) { // TODO: 1.21.9 removed spawn chunk, should we keep this?
+    public static void refreshSpawnMetadata(ServerPlayer player) {
         CompoundTag metadata = new CompoundTag();
         metadata.putString("id", HudDataPayload.CHANNEL.toString());
         metadata.putString("servux", ServuxProtocol.SERVUX_STRING);
-        putWorldData(metadata);
+        putWorldData(metadata, player);
 
         sendPacket(player, new HudDataPayload(HudDataPayloadType.PACKET_S2C_SPAWN_DATA, metadata));
     }
@@ -117,7 +139,7 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         ListTag list = new ListTag();
 
         recipes.forEach((recipeEntry -> {
-            DataResult<Tag> dr = Recipe.CODEC.encodeStart(NbtOps.INSTANCE, recipeEntry.value());
+            DataResult<Tag> dr = Recipe.DIRECT_CODEC.encodeStart(player.registryAccess().createSerializationContext(NbtOps.INSTANCE), recipeEntry.value());
 
             if (dr.result().isPresent()) {
                 CompoundTag entry = new CompoundTag();
@@ -133,8 +155,12 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
     }
 
     public static void refreshWeatherData(ServerPlayer player) {
+        if (!ServuxProtocolConfig.hudShareWeatherStatus
+                || !ServuxProtocol.hasPermissionLevel(player, ServuxProtocolConfig.hudWeatherPermissionLevel)) {
+            return;
+        }
         ServerLevel level = MinecraftServer.getServer().overworld();
-        if (!level.getGameRules().get(GameRules.ADVANCE_WEATHER)) {
+        if (!level.getGameRules().get(GameRules.ADVANCE_WEATHER)) { // Leaves - Paper 26.1: RULE_WEATHER_CYCLE -> ADVANCE_WEATHER, getBoolean -> get
             return;
         }
 
@@ -142,43 +168,54 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         nbt.putString("id", HudDataPayload.CHANNEL.toString());
         nbt.putString("servux", ServuxProtocol.SERVUX_STRING);
 
-        if (level.serverLevelData.isRaining() && level.serverLevelData.getRainTime() > -1) {
-            nbt.putInt("SetRaining", level.serverLevelData.getRainTime());
+        // Leaves - Paper 26.1: weather state moved from PaperLevelOverrides to saveddata.WeatherData
+        final WeatherData weatherData = level.getWeatherData();
+        if (weatherData.isRaining() && weatherData.getRainTime() > -1) {
+            nbt.putInt("SetRaining", weatherData.getRainTime());
             nbt.putBoolean("isRaining", true);
         } else {
             nbt.putBoolean("isRaining", false);
         }
 
-        if (level.serverLevelData.isThundering() && level.serverLevelData.getThunderTime() > -1) {
-            nbt.putInt("SetThundering", level.serverLevelData.getThunderTime());
+        if (weatherData.isThundering() && weatherData.getThunderTime() > -1) {
+            nbt.putInt("SetThundering", weatherData.getThunderTime());
             nbt.putBoolean("isThundering", true);
         } else {
             nbt.putBoolean("isThundering", false);
         }
 
-        if (level.serverLevelData.getClearWeatherTime() > -1) {
-            nbt.putInt("SetClear", level.serverLevelData.getClearWeatherTime());
+        if (weatherData.getClearWeatherTime() > -1) {
+            nbt.putInt("SetClear", weatherData.getClearWeatherTime());
         }
 
         sendPacket(player, new HudDataPayload(HudDataPayloadType.PACKET_S2C_WEATHER_TICK, nbt));
     }
 
-    private static void putWorldData(@NotNull CompoundTag metadata) {
-        ServerLevel level = MinecraftServer.getServer().overworld();
-        BlockPos spawnPos = level.levelData.getRespawnData().pos();
+    private static void putWorldData(@NotNull CompoundTag metadata, ServerPlayer player) {
+        boolean shareSeed = ServuxProtocolConfig.hudMetadataShareSeed
+                && ServuxProtocol.hasPermissionLevel(player, ServuxProtocolConfig.hudSeedPermissionLevel);
+        putWorldData(metadata, MinecraftServer.getServer(), players.getOrDefault(player, PROTOCOL_VERSION), shareSeed);
+    }
+
+    static void putWorldData(CompoundTag metadata, MinecraftServer server, int version, boolean shareSeed) {
+        var spawn = server.getRespawnData().globalPos();
+        BlockPos spawnPos = spawn.pos();
+        metadata.putString("spawnDimension", spawn.dimension().identifier().toString());
         metadata.putInt("spawnPosX", spawnPos.getX());
         metadata.putInt("spawnPosY", spawnPos.getY());
         metadata.putInt("spawnPosZ", spawnPos.getZ());
-        // metadata.putInt("spawnChunkRadius", level.getGameRules().getInt(GameRules.RULE_SPAWN_CHUNK_RADIUS)); // TODO: 1.21.9 removed spawn chunk, should we keep this?
+        if (version == LEGACY_PROTOCOL_VERSION) {
+            metadata.putInt("spawnChunkRadius", server.findRespawnDimension().getGameRules().get(GameRules.RESPAWN_RADIUS));
+        }
 
-        if (LeavesConfig.protocol.servux.hudMetadataShareSeed) {
-            metadata.putLong("worldSeed", level.getSeed());
+        if (shareSeed) {
+            metadata.putLong("worldSeed", server.overworld().getSeed());
         }
     }
 
     public static void refreshLoggers(ServerPlayer player, @Nonnull CompoundTag nbt) {
         if (!player.getBukkitEntity().hasPermission("servux.provider.hud_data.logger")) {
-            player.sendSystemMessage(Component.literal("Insufficient Permissions for Data Logger: 'any'.").withStyle(ChatFormatting.RED));
+            player.sendSystemMessage(Component.translatable("servux.hud_data.error.insufficient_for_loggers", "any"));
             return;
         }
 
@@ -196,50 +233,69 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
             }
         }
         if (!list.isEmpty()) {
-            loggerPlayers.put(player, list);
+            loggerPlayers.put(player, List.copyOf(list));
         } else {
             loggerPlayers.remove(player);
         }
     }
 
     private static boolean isLoggerTypeEnabled(DataLogger.Type type) {
-        return LeavesConfig.protocol.servux.hudEnabledLoggers.contains(type);
+        return ServuxProtocolConfig.hudEnabledLoggers.contains(type.getSerializedName());
     }
 
     @ProtocolHandler.Ticker
     public void protocolTick() {
-        for (ServerPlayer player : players) {
-            if (refreshSpawnMetadata) {
-                refreshSpawnMetadata(player);
+        boolean refreshSpawn = SPAWN_CHANGED.getAndSet(false);
+        if (!refreshSpawn && !ServuxProtocolConfig.hudShareWeatherStatus) return;
+        for (ServerPlayer player : players.keySet()) {
+            if (TickThread.isTickThreadFor(player)) {
+                refreshWorldData(player, refreshSpawn);
+            } else {
+                player.getBukkitEntity().taskScheduler.schedule(current -> {
+                    if (current == player) refreshWorldData(player, refreshSpawn);
+                }, null, 1L);
             }
-            refreshWeatherData(player);
         }
-        refreshSpawnMetadata = false;
+    }
+
+    private static void refreshWorldData(ServerPlayer player, boolean refreshSpawn) {
+        if (!players.containsKey(player) || player.hasDisconnected()) return;
+        if (refreshSpawn) refreshSpawnMetadata(player);
+        refreshWeatherData(player);
     }
 
     @ProtocolHandler.Ticker(tickerId = "logger")
     public void loggerTick() {
-        if (!LeavesConfig.protocol.servux.hudLoggerProtocol) {
+        if (!ServuxProtocolConfig.hudLoggerProtocol) {
             return;
         }
 
-        MinecraftServer server = MinecraftServer.getServer();
+        long currentTime = System.currentTimeMillis() / 50;
 
-        if (server.getTickCount() % LeavesConfig.protocol.servux.hudUpdateInterval == 0) {
-            DATA.clear();
+        if (currentTime % ServuxProtocolConfig.hudUpdateInterval == 0) {
+            MinecraftServer server = MinecraftServer.getServer();
             LOGGERS.forEach((type, logger) -> {
                 if (!isLoggerTypeEnabled(type)) {
                     return;
                 }
-                DATA.put(type, logger.getResult(server));
+                players.keySet().forEach(player -> {
+                    Tag ret = logger.getResult(server, this, player);
+                    if (ret != null) {
+                        DATA.put(type, player, ret);
+                    }
+                });
             });
         }
 
         loggerPlayers.forEach((player, list) -> {
             CompoundTag nbt = new CompoundTag();
             for (DataLogger.Type type : list) {
-                if (DATA.containsKey(type)) {
-                    nbt.put(type.getSerializedName(), DATA.get(type));
+                List<Tag> data0 = DATA.getZ(type, player);
+                if (data0.isEmpty()) continue;
+                Tag data = data0.getFirst();
+                if (data != null) {
+                    nbt.put(type.getSerializedName(), data);
+                    DATA.remove(type, player, data);
                 }
             }
             if (!nbt.isEmpty()) {
@@ -248,9 +304,13 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         });
     }
 
+    public void applyData(DataLogger.Type type, ServerPlayer player, Tag tag) {
+        DATA.put(type, player, tag);
+    }
+
     @Override
     public boolean isActive() {
-        return LeavesConfig.protocol.servux.hudMetadataProtocol;
+        return ServuxProtocolConfig.hudMetadataProtocol;
     }
 
     @Override
@@ -259,12 +319,20 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
     }
 
     public static void sendPacket(ServerPlayer player, HudDataPayload payload) {
+        Integer version = players.get(player);
+        if (version == null) {
+            return;
+        }
         if (payload.packetType == HudDataPayloadType.PACKET_S2C_NBT_RESPONSE_START) {
             FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
-            buffer.writeNbt(payload.nbt);
+            if (version == LEGACY_PROTOCOL_VERSION) {
+                buffer.writeNbt(payload.nbt);
+            } else {
+                ServuxDataByteBuf.write(buffer, payload.nbt);
+            }
             PacketSplitter.send(ServuxHudDataProtocol::sendWithSplitter, buffer, player);
         } else {
-            ProtocolUtils.sendPayloadPacket(player, payload);
+            ProtocolUtils.sendPayloadPacket(player, new HudDataPayload(payload.packetType, payload.nbt, payload.buffer, version));
         }
     }
 
@@ -281,6 +349,7 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         PACKET_C2S_RECIPE_MANAGER_REQUEST(6),
         PACKET_S2C_DATA_LOGGER_TICK(7),
         PACKET_C2S_DATA_LOGGER_REQUEST(8),
+        PACKET_C2S_UNREGISTER_REPLY(9),
         // For Packet Splitter (Oversize Packets, S2C)
         PACKET_S2C_NBT_RESPONSE_START(10),
         PACKET_S2C_NBT_RESPONSE_DATA(11);
@@ -289,11 +358,11 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
 
         HudDataPayloadType(int type) {
             this.type = type;
-            HudDataPayloadType.Helper.ID_TO_TYPE.put(type, this);
+            Helper.ID_TO_TYPE.put(type, this);
         }
 
         public static HudDataPayloadType fromId(int id) {
-            return HudDataPayloadType.Helper.ID_TO_TYPE.get(id);
+            return Helper.ID_TO_TYPE.get(id);
         }
 
         private static final class Helper {
@@ -301,46 +370,77 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         }
     }
 
-    public record HudDataPayload(HudDataPayloadType packetType, CompoundTag nbt, FriendlyByteBuf buffer) implements LeavesCustomPayload {
+    public record HudDataPayload(HudDataPayloadType packetType, CompoundTag nbt,
+                                 FriendlyByteBuf buffer, int protocolVersion) implements LeavesCustomPayload {
 
         @ID
         public static final Identifier CHANNEL = ServuxProtocol.id("hud_metadata");
 
         @Codec
         public static final StreamCodec<FriendlyByteBuf, HudDataPayload> CODEC = StreamCodec.of(
-            (buf, payload) -> {
-                buf.writeVarInt(payload.packetType().type);
-                switch (payload.packetType()) {
-                    case PACKET_S2C_NBT_RESPONSE_DATA -> buf.writeBytes(payload.buffer().copy());
-                    case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA, PACKET_C2S_SPAWN_DATA_REQUEST,
-                         PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK, PACKET_C2S_RECIPE_MANAGER_REQUEST,
-                         PACKET_C2S_DATA_LOGGER_REQUEST, PACKET_S2C_DATA_LOGGER_TICK -> buf.writeNbt(payload.nbt());
-                }
-            },
-            buf -> {
-                HudDataPayloadType type = HudDataPayloadType.fromId(buf.readVarInt());
-                if (type == null) {
+                (buf, payload) -> {
+                    buf.writeVarInt(payload.packetType().type);
+                    switch (payload.packetType()) {
+                        case PACKET_S2C_NBT_RESPONSE_DATA ->
+                                buf.writeBytes(payload.buffer(), payload.buffer().readerIndex(), payload.buffer().readableBytes());
+                        // The handshake remains vanilla network NBT in both protocol versions.
+                        case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA -> buf.writeNbt(payload.nbt());
+                        case PACKET_C2S_SPAWN_DATA_REQUEST,
+                             PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK, PACKET_C2S_RECIPE_MANAGER_REQUEST,
+                             PACKET_C2S_DATA_LOGGER_REQUEST, PACKET_S2C_DATA_LOGGER_TICK -> {
+                            if (payload.protocolVersion() == LEGACY_PROTOCOL_VERSION) {
+                                buf.writeNbt(payload.nbt());
+                            } else {
+                                ServuxDataByteBuf.write(buf, payload.nbt());
+                            }
+                        }
+                        case PACKET_C2S_UNREGISTER_REPLY -> ServuxDataByteBuf.write(buf, payload.nbt());
+                    }
+                },
+                buf -> {
+                    HudDataPayloadType type = HudDataPayloadType.fromId(buf.readVarInt());
+                    if (type == null) {
+                        throw new IllegalStateException("invalid packet type received");
+                    }
+                    switch (type) {
+                        case PACKET_S2C_NBT_RESPONSE_DATA -> {
+                            return new HudDataPayload(type, new FriendlyByteBuf(buf.readBytes(buf.readableBytes())));
+                        }
+                        case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA -> {
+                            CompoundTag nbt = buf.readNbt();
+                            if (nbt == null) {
+                                throw new IllegalArgumentException("Missing Servux HUD metadata");
+                            }
+                            return new HudDataPayload(type, nbt, null, nbt.getIntOr("version", -1));
+                        }
+                        case PACKET_C2S_SPAWN_DATA_REQUEST,
+                             PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK,
+                             PACKET_C2S_RECIPE_MANAGER_REQUEST, PACKET_C2S_DATA_LOGGER_REQUEST,
+                             PACKET_S2C_DATA_LOGGER_TICK -> {
+                            // A v2 compound starts with TAG_COMPOUND; a v3 length prefix
+                            // is at most 16 MiB and cannot start with that byte.
+                            if (buf.getUnsignedByte(buf.readerIndex()) == Tag.TAG_COMPOUND
+                                    || (buf.readableBytes() == 1 && buf.getByte(buf.readerIndex()) == Tag.TAG_END)) {
+                                CompoundTag nbt = buf.readNbt();
+                                return new HudDataPayload(type, nbt == null ? new CompoundTag() : nbt, null, LEGACY_PROTOCOL_VERSION);
+                            }
+                            return new HudDataPayload(type, ServuxDataByteBuf.read(buf, 16 * 1024 * 1024));
+                        }
+                        case PACKET_C2S_UNREGISTER_REPLY -> {
+                            ServuxDataByteBuf.skip(buf);
+                            return new HudDataPayload(type, new CompoundTag());
+                        }
+                    }
                     throw new IllegalStateException("invalid packet type received");
                 }
-                switch (type) {
-                    case PACKET_S2C_NBT_RESPONSE_DATA -> {
-                        return new HudDataPayload(type, new FriendlyByteBuf(buf.readBytes(buf.readableBytes())));
-                    }
-                    case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA, PACKET_C2S_SPAWN_DATA_REQUEST, PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK,
-                         PACKET_C2S_RECIPE_MANAGER_REQUEST, PACKET_C2S_DATA_LOGGER_REQUEST, PACKET_S2C_DATA_LOGGER_TICK -> {
-                        return new HudDataPayload(type, buf.readNbt());
-                    }
-                }
-                throw new IllegalStateException("invalid packet type received");
-            }
         );
 
         public HudDataPayload(HudDataPayloadType type, CompoundTag nbt) {
-            this(type, nbt, null);
+            this(type, nbt, null, PROTOCOL_VERSION);
         }
 
         public HudDataPayload(HudDataPayloadType type, FriendlyByteBuf buffer) {
-            this(type, new CompoundTag(), buffer);
+            this(type, new CompoundTag(), buffer, PROTOCOL_VERSION);
         }
     }
 }
