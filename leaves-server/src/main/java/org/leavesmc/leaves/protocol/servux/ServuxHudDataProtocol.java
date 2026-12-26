@@ -274,7 +274,7 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
     public static void sendPacket(ServerPlayer player, HudDataPayload payload) {
         if (payload.packetType == HudDataPayloadType.PACKET_S2C_NBT_RESPONSE_START) {
             FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
-            ServuxDataByteBuf.write(buffer, payload.nbt);
+            buffer.writeNbt(payload.nbt);
             PacketSplitter.send(ServuxHudDataProtocol::sendWithSplitter, buffer, player);
         } else {
             ProtocolUtils.sendPayloadPacket(player, payload);
@@ -294,7 +294,6 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
         PACKET_C2S_RECIPE_MANAGER_REQUEST(6),
         PACKET_S2C_DATA_LOGGER_TICK(7),
         PACKET_C2S_DATA_LOGGER_REQUEST(8),
-        PACKET_C2S_UNREGISTER_REPLY(9),
         // For Packet Splitter (Oversize Packets, S2C)
         PACKET_S2C_NBT_RESPONSE_START(10),
         PACKET_S2C_NBT_RESPONSE_DATA(11);
@@ -329,7 +328,6 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
                     case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA, PACKET_C2S_SPAWN_DATA_REQUEST,
                          PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK, PACKET_C2S_RECIPE_MANAGER_REQUEST,
                          PACKET_C2S_DATA_LOGGER_REQUEST, PACKET_S2C_DATA_LOGGER_TICK -> buf.writeNbt(payload.nbt());
-                    case PACKET_C2S_UNREGISTER_REPLY -> ServuxDataByteBuf.write(buf, payload.nbt());
                 }
             },
             buf -> {
@@ -344,10 +342,6 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
                     case PACKET_C2S_METADATA_REQUEST, PACKET_S2C_METADATA, PACKET_C2S_SPAWN_DATA_REQUEST, PACKET_S2C_SPAWN_DATA, PACKET_S2C_WEATHER_TICK,
                          PACKET_C2S_RECIPE_MANAGER_REQUEST, PACKET_C2S_DATA_LOGGER_REQUEST, PACKET_S2C_DATA_LOGGER_TICK -> {
                         return new HudDataPayload(type, buf.readNbt());
-                    }
-                    case PACKET_C2S_UNREGISTER_REPLY -> {
-                            ServuxDataByteBuf.skip(buf);
-                            return new HudDataPayload(type, new CompoundTag());
                     }
                 }
                 throw new IllegalStateException("invalid packet type received");
