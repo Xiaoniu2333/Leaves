@@ -89,10 +89,6 @@ public class ServuxHudDataProtocol implements LeavesProtocol {
             case PACKET_C2S_DATA_LOGGER_REQUEST -> {
                 if (players.contains(player)) refreshLoggers(player, payload.nbt);
             }
-            case PACKET_C2S_UNREGISTER_REPLY -> {
-                players.remove(player);
-                loggerPlayers.remove(player);
-            }
         }
     }
 
